@@ -29,6 +29,6 @@
     "pages:deploy": "wrangler pages deploy public --project-name tg-dualbot-cloudflare"
   },
   "devDependencies": {
-    "wrangler": "4.151.1"
+    "wrangler": "^4.0.0"
   }
 }
