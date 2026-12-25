@@ -17,7 +17,7 @@ crons = ["* * * * *"]
 # database_id 只是资源编号，拿到也调不了任何 API（真正的凭据不在这里），所以明文放着。
 [[d1_databases]]
 binding = "DB"
-database_name = "tc044-v2"
+database_name = "tg-dualbot-db"
 database_id = "fce83635-4b57-4d04-bf5e-8392007f7446"
 
 # 这里刻意不写 [vars]。PUBLIC_BASE_URL、TURNSTILE_SITE_KEY、ADMIN_CHAT_IDS 等变量
