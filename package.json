@@ -26,6 +26,7 @@
     "db:upgrade:moderation": "wrangler d1 execute tc044-v2 --file=./migrations/0009_moderation_reason.sql --remote",
     "db:upgrade:broadcast": "wrangler d1 execute tc044-v2 --file=./migrations/0010_broadcast.sql --remote",
     "db:upgrade:login-attempts": "wrangler d1 execute tc044-v2 --file=./migrations/0011_login_attempts_and_prompt.sql --remote",
+    "db:upgrade:panel-sessions": "wrangler d1 execute tc044-v2 --file=./migrations/0012_panel_sessions.sql --remote",
     "pages:deploy": "wrangler pages deploy public --project-name tg-dualbot-cloudflare"
   },
   "devDependencies": {

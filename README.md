@@ -913,17 +913,17 @@ curl.exe "https://api.telegram.org/bot<BOT_TOKEN>/getWebhookInfo"
 
 `allowed_updates` 必须包含 `callback_query`，否则管理员通知里的 inline 按钮无法回调。`my_chat_member` 用于接收“用户屏蔽/解除屏蔽机器人”的实时事件，屏蔽提醒与一键拉黑按钮依赖它；删掉这一项后屏蔽提醒不会再出现。
 
-如果 Webhook 已经设好、只是 `allowed_updates` 漏了这一项，不用重新跑上面的 curl，打开这个地址即可：
+如果 Webhook 已经设好、只是 `allowed_updates` 漏了这一项，不用重新跑上面的 curl，POST 这个地址即可：
 
-```
-https://<PUBLIC_BASE_URL>/init/<TELEGRAM_SECRET_TOKEN>
+```powershell
+curl.exe -X POST -H "X-Init-Secret: <TELEGRAM_SECRET_TOKEN>" "https://<PUBLIC_BASE_URL>/init"
 ```
 
 页面会先读出 Webhook 的完整现状（地址、订阅项、最大连接数、固定 IP、有无自签证书、待处理更新数），缺 `my_chat_member` 才补齐，再把 Telegram 返回的结果显示出来。
 
 它只增不改：地址一律沿用 Telegram 里已存的原值，绝不自造；`max_connections` 与 `ip_address` 读到什么就原样带回（`setWebhook` 是覆盖式语义，漏传的字段可能被重置成默认值）；也绝不传 `drop_pending_updates`，不会丢掉还没推给机器人的更新。如果线上用了自签证书，因为证书本体读不回来、无法原样带回，页面会拒绝执行并提示手动处理，不会把证书清掉。已有 `my_chat_member`、或订阅项为空（空表示接收全部更新）时，页面只报告「无需改动」，不写任何东西。
 
-这个地址的密钥就是 `TELEGRAM_SECRET_TOKEN`，等同于后台凭据，不要外传。
+该端点只接受 POST，密钥放在 `X-Init-Secret` 请求头中，不再放在 URL 路径里，避免进入请求日志、浏览器历史和 Referer。请求头里的密钥就是 `TELEGRAM_SECRET_TOKEN`，等同于后台凭据，不要外传。
 
 ### Telegram Mini App 验证
 
@@ -1113,7 +1113,7 @@ npm run db:upgrade:fingerprint-v2
 - 普通变量和敏感值都放 Cloudflare Dashboard，`wrangler.toml` 不写 `[vars]`，避免部署时把线上配置覆盖成空值。
 - `PANEL_SECRET` 建议使用随机长字符串。
 - D1 Binding 名称必须是 `DB`，不要改成其他名称。
-- `TELEGRAM_SECRET_TOKEN` 必须使用随机字符串，并在设置 Webhook 时同步传入；未配置时 Webhook 端点会 fail-closed 返回 500。
+- `TELEGRAM_SECRET_TOKEN` 必须使用随机字符串，并在设置 Webhook 时同步传入；未配置时 Webhook 端点会 fail-closed 返回 500。如果曾使用旧版 `/init/<TELEGRAM_SECRET_TOKEN>` 地址，建议轮换该令牌后重新 `setWebhook`（只影响这一个变量，其他环境变量不受影响）。
 - 使用话题模式时，`TOPIC_GROUP_ID` 必须是开启 Topics/Forum 的超级群 ID，且 Bot 需要创建话题和发送消息权限。
 - Turnstile Widget 的 Hostname 要包含 Workers、Pages 或自定义域名。
 - 管理员 Chat ID 示例可用 `123456789`，正式部署要换成真实管理员 ID。

@@ -15,6 +15,7 @@ const VERIFY_PROCESSING_STALE_MS = 2 * 60 * 1000;
 const VERIFY_PROMPT_COOLDOWN_MS = 60 * 1000;
 const LOGIN_RATE_WINDOW_SECONDS = 15 * 60;
 const LOGIN_RATE_MAX_ATTEMPTS = 10;
+const PANEL_SESSION_DAYS = 14;
 const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const DEFAULT_CONTROL_MODE = "web";
 const DEFAULT_TOPIC_CREATE_POLICY = "after_verify";
@@ -68,9 +69,13 @@ export async function handleRequest(request, env, ctx) {
     if (path === "/health") {
         return text("ok");
     }
-    // 初始化 / 运维端点：路径里的密钥就是 TELEGRAM_SECRET_TOKEN，无需登录。
+    // 初始化 / 运维端点：只接受 POST，密钥放请求头，不再把 TELEGRAM_SECRET_TOKEN 放进 URL 路径。
     // 用途：把 Telegram Webhook 的订阅项补齐（漏掉 my_chat_member 时屏蔽提醒收不到）。
-    if (env.TELEGRAM_SECRET_TOKEN && path === `/init/${env.TELEGRAM_SECRET_TOKEN}`) {
+    if (path === "/init") {
+        if (method !== "POST") return text("method not allowed", 405);
+        if (!env.TELEGRAM_SECRET_TOKEN) return text("TELEGRAM_SECRET_TOKEN missing", 500);
+        const got = request.headers.get("X-Init-Secret") || "";
+        if (!constantTimeEqual(got, env.TELEGRAM_SECRET_TOKEN)) return text("forbidden", 403);
         return html(await webhookSubscriptionPage(env));
     }
     if (path === "/telegram/webhook" && method === "POST") {
@@ -100,13 +105,26 @@ export async function handleRequest(request, env, ctx) {
         return loginSubmit(request, env);
     }
     if (path === "/logout") {
+        const token = parseCookies(request)[COOKIE_NAME] || "";
+        if (token) {
+            try {
+                await env.DB.prepare("DELETE FROM panel_sessions WHERE token_hash=?").bind(await panelSessionHash(env, token)).run();
+            } catch (error) {
+                // 数据库异常也要让浏览器清掉 Cookie。
+            }
+        }
         const response = redirect("/login", request);
-        response.headers.append("Set-Cookie", `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
+        const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+        response.headers.append("Set-Cookie", `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax${secure}`);
         return response;
     }
 
     if (!(await isLoggedIn(request, env))) {
         return redirect("/login", request);
+    }
+    // 后台写操作只接受同源浏览器请求；浏览器对 POST 会带 Origin，非同源直接拒绝。
+    if (method === "POST" && !isSameOriginPost(request)) {
+        return text("forbidden", 403);
     }
 
     if (path === "/" && method === "GET") return dashboard(request, env);
@@ -188,6 +206,18 @@ export async function handleRequest(request, env, ctx) {
 function normalizePath(path) {
     if (!path || path === "") return "/";
     return path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+}
+
+function isSameOriginPost(request) {
+    const origin = request.headers.get("Origin");
+    if (!origin) return true;
+    try {
+        const originUrl = new URL(origin);
+        const requestUrl = new URL(request.url);
+        return originUrl.protocol === requestUrl.protocol && originUrl.host === requestUrl.host;
+    } catch (error) {
+        return false;
+    }
 }
 
 function text(body, status = 200) {
@@ -1028,16 +1058,40 @@ function panelSecret(env) {
     return String(env.PANEL_SECRET || "");
 }
 
-async function sessionToken(env) {
-    const secret = panelSecret(env);
-    if (!secret) return "";
-    return sha256Hex(`${panelUser(env)}|${secret}`);
+async function panelSessionHash(env, token) {
+    return sha256Hex(`${String(token || "")}|${panelSecret(env)}`);
+}
+
+async function createPanelSession(env) {
+    await ensureVerificationSchema(env);
+    const token = randomToken();
+    const tokenHash = await panelSessionHash(env, token);
+    const now = Date.now();
+    const createdAt = new Date(now).toISOString();
+    const expiresAt = new Date(now + PANEL_SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+    await env.DB.prepare("DELETE FROM panel_sessions WHERE expires_at<=?").bind(createdAt).run();
+    await env.DB.prepare("INSERT INTO panel_sessions(token_hash, created_at, expires_at) VALUES(?,?,?)")
+        .bind(tokenHash, createdAt, expiresAt)
+        .run();
+    return token;
 }
 
 async function isLoggedIn(request, env) {
     if (!panelSecret(env)) return false;
     const token = parseCookies(request)[COOKIE_NAME] || "";
-    return Boolean(token) && constantTimeEqual(token, await sessionToken(env));
+    if (!token) return false;
+    try {
+        const tokenHash = await panelSessionHash(env, token);
+        const row = await env.DB.prepare("SELECT expires_at FROM panel_sessions WHERE token_hash=?").bind(tokenHash).first();
+        if (!row?.expires_at) return false;
+        if (row.expires_at <= nowIso()) {
+            await env.DB.prepare("DELETE FROM panel_sessions WHERE token_hash=?").bind(tokenHash).run().catch(() => {});
+            return false;
+        }
+        return true;
+    } catch (error) {
+        return false;
+    }
 }
 
 async function loginAttemptKey(request) {
@@ -1095,11 +1149,12 @@ async function loginSubmit(request, env) {
         return html(loginPage("用户名或密码错误"), 401);
     }
     await clearLoginFailures(env, request);
+    const session = await createPanelSession(env);
     const response = redirect("/", request);
     const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
     response.headers.append(
         "Set-Cookie",
-        `${COOKIE_NAME}=${encodeURIComponent(await sessionToken(env))}; Path=/; Max-Age=${60 * 60 * 24 * 14}; HttpOnly; SameSite=Lax${secure}`,
+        `${COOKIE_NAME}=${encodeURIComponent(session)}; Path=/; Max-Age=${PANEL_SESSION_DAYS * 24 * 60 * 60}; HttpOnly; SameSite=Lax${secure}`,
     );
     return response;
 }
@@ -1511,6 +1566,8 @@ async function userBlockSet(request, env, userId, blocked) {
     await setBlock(env, userId, blocked, reason || (blocked ? (fromModeration ? "名单管理页手动封禁" : "Web 用户管理页手动封禁") : ""));
     if (blocked) {
         await sendUserNoticeSafely(env, userId, "管理员已将你加入黑名单，后续消息不会被转发。", { userId, stage: "block-web" });
+    } else {
+        await sendUserNoticeSafely(env, userId, "管理员已解除你的黑名单，现在可以继续发送消息。", { userId, stage: "unblock-web" });
     }
     return redirect(fromModeration ? "/moderation" : "/users", request);
 }
@@ -1685,11 +1742,12 @@ async function rulesPage(request, env) {
 async function rulesSave(request, env) {
     const form = await request.formData();
     const keywords = String(form.get("keywords") || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-    await env.DB.prepare("DELETE FROM spam_keywords").run();
+    const statements = [env.DB.prepare("DELETE FROM spam_keywords")];
     for (const keyword of [...new Set(keywords)]) {
-        await env.DB.prepare("INSERT INTO spam_keywords(keyword, created_at) VALUES(?, ?)").bind(keyword, nowIso()).run();
+        statements.push(env.DB.prepare("INSERT INTO spam_keywords(keyword, created_at) VALUES(?, ?)").bind(keyword, nowIso()));
     }
-    await setSetting(env, "spam_auto_block", form.get("auto_block") ? "true" : "false");
+    statements.push(setSettingStatement(env, "spam_auto_block", form.get("auto_block") ? "true" : "false"));
+    await env.DB.batch(statements);
     return redirect("/rules", request);
 }
 
@@ -1785,18 +1843,20 @@ async function settingsSave(request, env) {
     const safeMode = ["web", "topic", "both"].includes(mode) ? mode : DEFAULT_CONTROL_MODE;
     const policy = String(form.get("topic_create_policy") || DEFAULT_TOPIC_CREATE_POLICY).trim().toLowerCase();
     const safePolicy = ["after_verify", "first_message"].includes(policy) ? policy : DEFAULT_TOPIC_CREATE_POLICY;
-    await setSetting(env, "admin_chat_ids", String(form.get("admin_chat_ids") || ""));
-    await setSetting(env, "welcome_message", String(form.get("welcome_message") || "").trim());
-    await setSetting(env, "control_mode", safeMode);
-    await setSetting(env, "topic_group_id", String(form.get("topic_group_id") || "").trim());
-    await setSetting(env, "topic_create_policy", safePolicy);
-    await setSetting(env, "topic_sync_web_replies", form.get("topic_sync_web_replies") ? "true" : "false");
-    await setSetting(env, "fp_weak_suspect_enabled", form.get("fp_weak_suspect_enabled") ? "true" : "false");
-    await setSetting(env, "fp_auto_block_enabled", form.get("fp_auto_block_enabled") ? "true" : "false");
     const minScore = Number(String(form.get("fp_auto_block_min_score") || "").trim());
-    await setSetting(env, "fp_auto_block_min_score", String(
-        Number.isFinite(minScore) && minScore >= 60 && minScore <= 100 ? Math.round(minScore) : FP_AUTO_BLOCK_DEFAULT_SCORE,
-    ));
+    await env.DB.batch([
+        setSettingStatement(env, "admin_chat_ids", String(form.get("admin_chat_ids") || "")),
+        setSettingStatement(env, "welcome_message", String(form.get("welcome_message") || "").trim()),
+        setSettingStatement(env, "control_mode", safeMode),
+        setSettingStatement(env, "topic_group_id", String(form.get("topic_group_id") || "").trim()),
+        setSettingStatement(env, "topic_create_policy", safePolicy),
+        setSettingStatement(env, "topic_sync_web_replies", form.get("topic_sync_web_replies") ? "true" : "false"),
+        setSettingStatement(env, "fp_weak_suspect_enabled", form.get("fp_weak_suspect_enabled") ? "true" : "false"),
+        setSettingStatement(env, "fp_auto_block_enabled", form.get("fp_auto_block_enabled") ? "true" : "false"),
+        setSettingStatement(env, "fp_auto_block_min_score", String(
+            Number.isFinite(minScore) && minScore >= 60 && minScore <= 100 ? Math.round(minScore) : FP_AUTO_BLOCK_DEFAULT_SCORE,
+        )),
+    ]);
     return redirect("/settings", request);
 }
 
@@ -2245,7 +2305,7 @@ async function verifyPage(request, env, token = "", error = "") {
     return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>继续聊天前需要验证</title>${verifyStyle()}<script src="https://telegram.org/js/telegram-web-app.js"></script><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head><body><main><form id="verifyForm" class="card" method="post" action="/verify/${h(token)}">
 <h1>继续聊天前需要验证</h1><p class="muted">此页面使用 Cloudflare Turnstile 进行人机验证。验证通过后，机器人会为你建立独立话题并转发后续消息。</p>${error ? `<div class="error">${h(error)}</div>` : ""}
 <input type="hidden" id="client_data" name="client_data" value="">
-<div class="cf-turnstile" data-sitekey="${h(env.TURNSTILE_SITE_KEY)}"></div>
+<div class="cf-turnstile" data-sitekey="${h(env.TURNSTILE_SITE_KEY)}" data-action="verify"></div>
 <button id="submitBtn" type="submit">完成验证</button></form></main><script>
 const VERIFY_TOKEN = ${tokenJson};
 const FINGERPRINT_FONTS = ${fingerprintFontsJson};
@@ -2704,7 +2764,10 @@ async function verifySubmit(request, env, token = "") {
     verifyForm.append("response", turnstileToken);
     if (ip) verifyForm.append("remoteip", ip);
     const result = await fetch(TURNSTILE_VERIFY_URL, { method: "POST", body: verifyForm }).then((r) => r.json());
-    if (!result.success) {
+    const requestHost = new URL(request.url).hostname.toLowerCase();
+    const turnstileAction = String(result.action || "");
+    const turnstileHostname = String(result.hostname || "").toLowerCase();
+    if (!result.success || turnstileAction !== "verify" || (turnstileHostname && requestHost && turnstileHostname !== requestHost)) {
         await logEvent(env, "warn", "turnstile verification failed", result);
         return html(await verifyPage(request, env, token, "验证失败，请刷新后重试。"), 400);
     }
@@ -3544,6 +3607,7 @@ async function handleCommand(env, message, command, isAdmin) {
         const user = message.from || {};
         await upsertUser(env, user);
         if (!(await isVerified(env, user.id))) {
+            if (await verificationPromptOnCooldown(env, user.id, VERIFY_PROMPT_COOLDOWN_MS)) return;
             await sendVerificationPrompt(env, chatId, user, "请先完成验证后再开始聊天。验证通过前，你发送的消息不会被转发。");
             return;
         }
@@ -3552,8 +3616,10 @@ async function handleCommand(env, message, command, isAdmin) {
         return;
     }
     if (command.name === "verify") {
-        await upsertUser(env, message.from || {});
-        await sendVerificationPrompt(env, chatId, message.from || {}, "请打开验证页面完成 Cloudflare 验证。");
+        const from = message.from || {};
+        await upsertUser(env, from);
+        if (await verificationPromptOnCooldown(env, from.id, VERIFY_PROMPT_COOLDOWN_MS)) return;
+        await sendVerificationPrompt(env, chatId, from, "请打开验证页面完成 Cloudflare 验证。");
         return;
     }
     if (!isAdmin) {
@@ -3574,6 +3640,7 @@ async function handleCommand(env, message, command, isAdmin) {
         } else if (command.name === "unblock") {
             const uid = parseUserId(command.args);
             await setBlock(env, uid, false);
+            await sendUserNoticeSafely(env, uid, "管理员已解除你的黑名单，现在可以继续发送消息。", { userId: uid, stage: "unblock-command" });
             await tgSendMessage(env, chatId, `已解封用户 ${uid}`);
         } else if (command.name === "note") {
             const [uid, note] = parseUserIdAndText(command.args);
@@ -4059,11 +4126,14 @@ async function getSetting(env, key, fallback = "") {
     return row?.value ?? fallback;
 }
 
-async function setSetting(env, key, value) {
-    await env.DB.prepare(`INSERT INTO settings(key, value, updated_at) VALUES(?,?,?)
+function setSettingStatement(env, key, value) {
+    return env.DB.prepare(`INSERT INTO settings(key, value, updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
-        .bind(key, String(value ?? ""), nowIso())
-        .run();
+        .bind(key, String(value ?? ""), nowIso());
+}
+
+async function setSetting(env, key, value) {
+    await setSettingStatement(env, key, value).run();
 }
 
 async function scalar(env, sql, ...bindings) {
@@ -4103,6 +4173,14 @@ async function latestPendingVerificationSession(env, userId) {
     return env.DB.prepare(
         "SELECT * FROM verification_sessions WHERE user_id=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 1",
     ).bind(Number(userId), nowIso()).first();
+}
+
+async function verificationPromptOnCooldown(env, userId, cooldownMs) {
+    await ensureVerificationSchema(env);
+    const existing = await latestPendingVerificationSession(env, userId);
+    if (!existing) return false;
+    const lastPromptMs = Date.parse(existing.last_prompt_at || existing.created_at || "") || 0;
+    return lastPromptMs > 0 && Date.now() - lastPromptMs < cooldownMs;
 }
 
 async function createVerificationLink(env, from, chatId = null, request = null) {
@@ -4675,6 +4753,14 @@ async function ensureVerificationSchema(env) {
             "ts INTEGER NOT NULL)",
         ).run();
     }
+    if (!schemaObjects.has("table:panel_sessions")) {
+        await env.DB.prepare(
+            "CREATE TABLE IF NOT EXISTS panel_sessions (" +
+            "token_hash TEXT PRIMARY KEY, " +
+            "created_at TEXT NOT NULL, " +
+            "expires_at TEXT NOT NULL)",
+        ).run();
+    }
     if (!schemaObjects.has("table:webrtc_identity_labels")) {
         await env.DB.prepare(
             "CREATE TABLE IF NOT EXISTS webrtc_identity_labels (" +
@@ -4799,6 +4885,7 @@ async function ensureVerificationSchema(env) {
     const indexes = [
         { name: "idx_login_attempts_ts", sql: "CREATE INDEX IF NOT EXISTS idx_login_attempts_ts ON login_attempts(ts)" },
         { name: "idx_login_attempts_key_ts", sql: "CREATE INDEX IF NOT EXISTS idx_login_attempts_key_ts ON login_attempts(ip_hash, ts)" },
+        { name: "idx_panel_sessions_expires", sql: "CREATE INDEX IF NOT EXISTS idx_panel_sessions_expires ON panel_sessions(expires_at)" },
         { name: "idx_users_topic", sql: "CREATE INDEX IF NOT EXISTS idx_users_topic ON users(topic_chat_id, topic_thread_id)" },
         { name: "idx_users_inbound_muted", sql: "CREATE INDEX IF NOT EXISTS idx_users_inbound_muted ON users(inbound_muted, updated_at DESC)" },
         { name: "idx_users_blocked", sql: "CREATE INDEX IF NOT EXISTS idx_users_blocked ON users(blocked, updated_at DESC)" },

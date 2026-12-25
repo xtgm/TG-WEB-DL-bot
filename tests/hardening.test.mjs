@@ -25,6 +25,7 @@ function makeState(overrides = {}) {
         },
         sessions: [],
         attempts: [],
+        panelSessions: [],
         updates: new Set(),
         logs: [],
     };
@@ -47,6 +48,9 @@ function makeDb(state) {
                     if (sql.includes("SELECT value FROM settings WHERE key=?")) return null;
                     if (sql.includes("SELECT COUNT(*) FROM login_attempts WHERE ip_hash=? AND ts>=?")) {
                         return { count: state.attempts.filter((a) => a.ip_hash === bindings[0] && a.ts >= bindings[1]).length };
+                    }
+                    if (sql.includes("SELECT expires_at FROM panel_sessions WHERE token_hash=?")) {
+                        return state.panelSessions.find((s) => s.token_hash === bindings[0]) || null;
                     }
                     if (sql.includes("SELECT * FROM verification_sessions WHERE user_id=? AND status='pending' AND expires_at>?")) {
                         const row = state.sessions
@@ -129,6 +133,18 @@ function makeDb(state) {
                         state.attempts = state.attempts.filter((a) => a.ts >= bindings[0]);
                         return { meta: { changes: 1 } };
                     }
+                    if (sql.includes("DELETE FROM panel_sessions WHERE expires_at<=?")) {
+                        state.panelSessions = state.panelSessions.filter((s) => s.expires_at > bindings[0]);
+                        return { meta: { changes: 1 } };
+                    }
+                    if (sql.includes("INSERT INTO panel_sessions")) {
+                        state.panelSessions.push({ token_hash: bindings[0], created_at: bindings[1], expires_at: bindings[2] });
+                        return { meta: { changes: 1 } };
+                    }
+                    if (sql.includes("DELETE FROM panel_sessions WHERE token_hash=?")) {
+                        state.panelSessions = state.panelSessions.filter((s) => s.token_hash !== bindings[0]);
+                        return { meta: { changes: 1 } };
+                    }
                     if (sql.includes("INSERT INTO login_attempts(ip_hash, ts)")) {
                         state.attempts.push({ ip_hash: bindings[0], ts: bindings[1] });
                         return { meta: { changes: 1 } };
@@ -191,6 +207,7 @@ function loginRequest(ip, username, password) {
     const otherIp = await handleRequest(loginRequest("203.0.113.3", "admin", "test-pass"), env, {});
     assert.equal(otherIp.status, 303);
     assert.ok(String(otherIp.headers.get("Set-Cookie") || "").includes("tg_dualbot_session="));
+    assert.equal(state.panelSessions.length, 1, "登录成功应把随机会话哈希写入 panel_sessions");
 }
 
 // 4. 未配置 TELEGRAM_SECRET_TOKEN 时 Webhook 直接拒绝，不能伪造 update。
@@ -259,15 +276,22 @@ function updateMessage(updateId, text, userId = 12345) {
         assert.equal(calls.filter((c) => c.method === "sendMessage").length, 2, "冷却结束后可再次提示");
         const reusedToken = state.sessions[0].token;
 
+        state.sessions[0].last_prompt_at = new Date(Date.now() - 5 * 60 * 1000).toISOString();
         await handleTelegramUpdate(env, updateMessage(4, "/verify"));
         assert.equal(state.sessions.length, 2, "显式 /verify 应创建新会话");
         assert.equal(state.sessions[0].status, "expired", "旧 pending 会话应被标记过期");
         assert.notEqual(state.sessions[1].token, reusedToken);
         assert.equal(state.sessions[1].status, "pending");
+        assert.equal(calls.filter((c) => c.method === "sendMessage").length, 3);
 
+        await handleTelegramUpdate(env, updateMessage(5, "/verify"));
+        assert.equal(state.sessions.length, 2, "冷却期内重复 /verify 不应再新建会话");
+        assert.equal(calls.filter((c) => c.method === "sendMessage").length, 3, "冷却期内重复 /verify 不应再发提示");
+
+        state.sessions[1].last_prompt_at = new Date(Date.now() - 5 * 60 * 1000).toISOString();
         state.user.verified = 1;
         state.user.verification_status = "verified";
-        await handleTelegramUpdate(env, updateMessage(5, "/verify"));
+        await handleTelegramUpdate(env, updateMessage(6, "/verify"));
         assert.equal(state.user.verification_status, "verified", "已验证用户生成验证链接时状态不能被改回 pending");
         assert.equal(state.sessions.length, 3);
     } finally {

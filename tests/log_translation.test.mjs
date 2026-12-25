@@ -92,7 +92,18 @@ const logResponse = await handleRequest(new Request("https://example.test/logs",
     PANEL_SECRET: panelSecret,
     DB: {
         prepare(sql) {
-            assert.match(String(sql), /FROM event_logs/);
+            const sqlText = String(sql);
+            if (sqlText.includes("FROM panel_sessions WHERE token_hash=?")) {
+                return {
+                    bind() {
+                        return this;
+                    },
+                    async first() {
+                        return { expires_at: new Date(Date.now() + 3600 * 1000).toISOString() };
+                    },
+                };
+            }
+            assert.match(sqlText, /FROM event_logs/);
             return {
                 bind() {
                     return this;
@@ -162,7 +173,12 @@ function logsEnv(sink, extraStats = []) {
                 sink.push(sql);
                 return {
                     bind() { return this; },
-                    async first() { return null; },
+                    async first() {
+                        if (sql.includes("FROM panel_sessions WHERE token_hash=?")) {
+                            return { expires_at: new Date(Date.now() + 3600 * 1000).toISOString() };
+                        }
+                        return null;
+                    },
                     async all() {
                         if (sql.includes("GROUP BY message")) {
                             return {

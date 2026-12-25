@@ -70,6 +70,9 @@ function makeDb(state) {
                         };
                     }
                     if (sql.includes("SELECT value FROM settings WHERE key=?")) return null;
+                    if (sql.includes("FROM panel_sessions WHERE token_hash=?")) {
+                        return { expires_at: new Date(Date.now() + 3600 * 1000).toISOString() };
+                    }
                     throw new Error("unexpected query: " + sql);
                 },
                 async all() {

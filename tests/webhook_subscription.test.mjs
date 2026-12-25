@@ -75,10 +75,13 @@ function makeFetch(state) {
 
 const originalFetch = globalThis.fetch;
 
-async function runInit(state) {
+async function runInit(state, secret = SECRET) {
     globalThis.fetch = makeFetch(state);
     try {
-        const response = await handleRequest(new Request(`https://example.test/init/${SECRET}`), makeEnv(state), {});
+        const response = await handleRequest(new Request("https://example.test/init", {
+            method: "POST",
+            headers: { "X-Init-Secret": secret },
+        }), makeEnv(state), {});
         return { status: response.status, body: await response.text() };
     } finally {
         globalThis.fetch = originalFetch;
@@ -139,12 +142,30 @@ async function runInit(state) {
     globalThis.fetch = makeFetch(state);
     let status;
     try {
-        const response = await handleRequest(new Request("https://example.test/init/wrong-secret"), makeEnv(state), {});
+        const response = await handleRequest(new Request("https://example.test/init", {
+            method: "POST",
+            headers: { "X-Init-Secret": "wrong-secret" },
+        }), makeEnv(state), {});
         status = response.status;
     } finally {
         globalThis.fetch = originalFetch;
     }
-    assert.notEqual(status, 200);
+    assert.equal(status, 403);
+    assert.equal(state.calls.length, 0);
+}
+
+// 5b. 密钥不再允许放在 URL 路径里，GET 也不允许触发写操作。
+{
+    const state = { url: WEBHOOK_URL, updates: ["message"], calls: [], logs: [] };
+    globalThis.fetch = makeFetch(state);
+    try {
+        const getResponse = await handleRequest(new Request("https://example.test/init"), makeEnv(state), {});
+        assert.equal(getResponse.status, 405);
+        const oldPathResponse = await handleRequest(new Request(`https://example.test/init/${SECRET}`), makeEnv(state), {});
+        assert.notEqual(oldPathResponse.status, 200);
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
     assert.equal(state.calls.length, 0);
 }
 
