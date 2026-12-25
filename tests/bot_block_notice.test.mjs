@@ -8,9 +8,9 @@ const TOPIC_GROUP = -1001234567890;
 const ADMIN_ID = 777;
 const USER_ID = 24680;
 
-function makeEnv(state) {
+function makeEnv(state, controlMode = "both") {
     return {
-        CONTROL_MODE: "both",
+        CONTROL_MODE: controlMode,
         TOPIC_GROUP_ID: String(TOPIC_GROUP),
         ADMIN_CHAT_IDS: String(ADMIN_ID),
         BOT_TOKEN: "test-token",
@@ -250,6 +250,29 @@ const originalFetch = globalThis.fetch;
     assert.ok(notice, "没有话题时应退回管理员私聊通知");
     assert.equal(Number(notice.payload.chat_id), ADMIN_ID);
     assert.equal(notice.payload.reply_markup.inline_keyboard.flat()[0].callback_data, `topicadmin:unban:${USER_ID}`);
+}
+
+// 8. 纯 topic 模式且没有话题：通知必须强制回退到管理员私聊，不能静默丢失。
+{
+    const state = baseState({
+        user_id: USER_ID,
+        username: "blocked_user",
+        full_name: "Blocked User",
+        blocked: 0,
+        topic_chat_id: null,
+        topic_thread_id: null,
+    });
+    globalThis.fetch = makeFetch(state);
+    try {
+        await handleTelegramUpdate(makeEnv(state, "topic"), blockUpdate(7008, "kicked"));
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+
+    const notice = state.calls.find((call) => call.method === "sendMessage");
+    assert.ok(notice, "纯 topic 模式下没有话题时应退回管理员私聊通知");
+    assert.equal(Number(notice.payload.chat_id), ADMIN_ID);
+    assert.equal(notice.payload.reply_markup.inline_keyboard.flat()[0].callback_data, `topicadmin:ban:${USER_ID}`);
 }
 
 console.log("bot block notice tests passed");

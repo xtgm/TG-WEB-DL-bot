@@ -12,6 +12,9 @@ const COOKIE_NAME = "tg_dualbot_session";
 const DEFAULT_PANEL_USER = "admin";
 const VERIFY_SESSION_HOURS = 24;
 const VERIFY_PROCESSING_STALE_MS = 2 * 60 * 1000;
+const VERIFY_PROMPT_COOLDOWN_MS = 60 * 1000;
+const LOGIN_RATE_WINDOW_SECONDS = 15 * 60;
+const LOGIN_RATE_MAX_ATTEMPTS = 10;
 const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const DEFAULT_CONTROL_MODE = "web";
 const DEFAULT_TOPIC_CREATE_POLICY = "after_verify";
@@ -799,9 +802,15 @@ async function confirmFingerprintMatch(env, userId, labelId, adminId, expectedPr
     }
     if (!best?.match?.qualifies) return { error: "当前指纹与该标签未达到候选门槛，不能确认。" };
     try {
-        const reference = Number(latest.profile.qualityScore || 0) >= FINGERPRINT_MIN_EXACT_QUALITY && latest.profile.httpKey
-            ? await insertFingerprintReference(env, label, userId, latest.row.slot, latest.profile, adminId)
-            : best.row;
+        let reference = best.row;
+        if (Number(latest.profile.qualityScore || 0) >= FINGERPRINT_MIN_EXACT_QUALITY && latest.profile.httpKey) {
+            try {
+                reference = await insertFingerprintReference(env, label, userId, latest.row.slot, latest.profile, adminId);
+            } catch (error) {
+                // 标签参考锚点已满 12 个时，不阻断人工确认：复用已命中的参考行建立用户关联即可。
+                if (!String(error?.message || error).includes("最多保存")) throw error;
+            }
+        }
         await upsertFingerprintUserLabel(env, userId, labelId, reference.id, adminId, best.match);
         return { label, reference, match: best.match, latest };
     } catch (error) {
@@ -999,7 +1008,14 @@ function parseCookies(request) {
     for (const part of raw.split(";")) {
         const idx = part.indexOf("=");
         if (idx === -1) continue;
-        cookies[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+        const name = part.slice(0, idx).trim();
+        const value = part.slice(idx + 1).trim();
+        try {
+            cookies[name] = decodeURIComponent(value);
+        } catch (error) {
+            // 畸形百分号编码的 Cookie 不能让整个请求 500，按原始值保留即可。
+            cookies[name] = value;
+        }
     }
     return cookies;
 }
@@ -1009,27 +1025,76 @@ function panelUser(env) {
 }
 
 function panelSecret(env) {
-    return env.PANEL_SECRET || "dev-secret-change-me";
+    return String(env.PANEL_SECRET || "");
 }
 
 async function sessionToken(env) {
-    return sha256Hex(`${panelUser(env)}|${panelSecret(env)}`);
+    const secret = panelSecret(env);
+    if (!secret) return "";
+    return sha256Hex(`${panelUser(env)}|${secret}`);
 }
 
 async function isLoggedIn(request, env) {
+    if (!panelSecret(env)) return false;
     const token = parseCookies(request)[COOKIE_NAME] || "";
     return Boolean(token) && constantTimeEqual(token, await sessionToken(env));
 }
 
+async function loginAttemptKey(request) {
+    const ip = visitorIp(request) || "unknown";
+    return sha256Hex(`login-attempt:${ip}`);
+}
+
+async function loginRateLimited(env, request) {
+    try {
+        await ensureVerificationSchema(env);
+        const key = await loginAttemptKey(request);
+        const now = Math.floor(Date.now() / 1000);
+        const since = now - LOGIN_RATE_WINDOW_SECONDS;
+        await env.DB.prepare("DELETE FROM login_attempts WHERE ts<?").bind(since).run();
+        const count = await scalar(env, "SELECT COUNT(*) FROM login_attempts WHERE ip_hash=? AND ts>=?", key, since);
+        return count >= LOGIN_RATE_MAX_ATTEMPTS;
+    } catch (error) {
+        // 限速是附加保护，数据库短暂不可用时不要连带把正常登录锁死。
+        return false;
+    }
+}
+
+async function recordLoginFailure(env, request) {
+    try {
+        const key = await loginAttemptKey(request);
+        await env.DB.prepare("INSERT INTO login_attempts(ip_hash, ts) VALUES(?,?)").bind(key, Math.floor(Date.now() / 1000)).run();
+    } catch (error) {
+        // 忽略，保持登录主流程可用。
+    }
+}
+
+async function clearLoginFailures(env, request) {
+    try {
+        const key = await loginAttemptKey(request);
+        await env.DB.prepare("DELETE FROM login_attempts WHERE ip_hash=?").bind(key).run();
+    } catch (error) {
+        // 忽略。
+    }
+}
+
 async function loginSubmit(request, env) {
+    const expectedPass = String(env.PANEL_PASSWORD || "");
+    if (!panelSecret(env) || !expectedPass) {
+        return html(loginPage("后台未完成安全配置：请先设置 PANEL_SECRET 与 PANEL_PASSWORD。"), 503);
+    }
+    if (await loginRateLimited(env, request)) {
+        return html(loginPage("登录尝试过于频繁，请 15 分钟后再试。"), 429);
+    }
     const form = await request.formData();
     const username = String(form.get("username") || "");
     const password = String(form.get("password") || "");
     const expectedUser = panelUser(env);
-    const expectedPass = env.PANEL_PASSWORD || "change-me";
     if (!constantTimeEqual(username, expectedUser) || !constantTimeEqual(password, expectedPass)) {
+        await recordLoginFailure(env, request);
         return html(loginPage("用户名或密码错误"), 401);
     }
+    await clearLoginFailures(env, request);
     const response = redirect("/", request);
     const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
     response.headers.append(
@@ -1347,7 +1412,7 @@ async function inboxReplySave(request, env, id) {
 
 async function retryInbox(request, env, id) {
     const row = await getInboxMessage(env, id);
-    if (!row) return redirect("/inbox", request);
+    if (!row || row.direction !== "in") return redirect("/inbox", request);
     try {
         await relayInboxByMode(env, row);
     } catch (error) {
@@ -1444,6 +1509,9 @@ async function userBlockSet(request, env, userId, blocked) {
         reason = String(form?.get("reason") || "").trim();
     }
     await setBlock(env, userId, blocked, reason || (blocked ? (fromModeration ? "名单管理页手动封禁" : "Web 用户管理页手动封禁") : ""));
+    if (blocked) {
+        await sendUserNoticeSafely(env, userId, "管理员已将你加入黑名单，后续消息不会被转发。", { userId, stage: "block-web" });
+    }
     return redirect(fromModeration ? "/moderation" : "/users", request);
 }
 
@@ -1537,6 +1605,7 @@ async function userDelete(request, env, userId) {
         env.DB.prepare("DELETE FROM verification_sessions WHERE user_id=?").bind(userId),
         env.DB.prepare("DELETE FROM ip_verifications WHERE user_id=?").bind(userId),
         env.DB.prepare("DELETE FROM inbox_messages WHERE user_id=?").bind(userId),
+        env.DB.prepare("DELETE FROM broadcast_recipients WHERE user_id=?").bind(userId),
         env.DB.prepare("DELETE FROM users WHERE user_id=?").bind(userId),
     ]);
     return redirect("/users", request);
@@ -2778,10 +2847,12 @@ function visitorIp(request) {
 }
 
 async function telegramWebhook(request, env) {
-    if (env.TELEGRAM_SECRET_TOKEN) {
-        const got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
-        if (!constantTimeEqual(got, env.TELEGRAM_SECRET_TOKEN)) return text("forbidden", 403);
+    if (!env.TELEGRAM_SECRET_TOKEN) {
+        console.error("TELEGRAM_SECRET_TOKEN is missing");
+        return text("TELEGRAM_SECRET_TOKEN missing", 500);
     }
+    const got = request.headers.get("X-Telegram-Bot-Api-Secret-Token") || "";
+    if (!constantTimeEqual(got, env.TELEGRAM_SECRET_TOKEN)) return text("forbidden", 403);
     if (!env.BOT_TOKEN) {
         await logEvent(env, "error", "BOT_TOKEN is missing", {});
         return text("BOT_TOKEN missing", 500);
@@ -2893,7 +2964,7 @@ async function handleBotChatMemberUpdate(env, updated) {
         const replyMarkup = { inline_keyboard: [[{ text: "🚫 拉黑该用户", callback_data: `topicadmin:ban:${userId}` }]] };
         // 通知只给管理员：已有话题就发进该用户的话题；从未交互过、没有话题的就退回管理员私聊。
         const posted = await postToExistingUserTopic(env, userId, text, { reply_markup: replyMarkup, parse_mode: "HTML" });
-        if (!posted) await notifyAdmins(env, text, { reply_markup: replyMarkup });
+        if (!posted) await notifyAdmins(env, text, { reply_markup: replyMarkup }, { force: true });
         return;
     }
 
@@ -2915,7 +2986,7 @@ async function handleBotChatMemberUpdate(env, updated) {
     const extra = { parse_mode: "HTML" };
     if (unbanMarkup) extra.reply_markup = unbanMarkup;
     const posted = await postToExistingUserTopic(env, userId, text, extra);
-    if (!posted) await notifyAdmins(env, text, unbanMarkup ? { reply_markup: unbanMarkup } : {});
+    if (!posted) await notifyAdmins(env, text, unbanMarkup ? { reply_markup: unbanMarkup } : {}, { force: true });
 }
 
 async function controlMode(env) {
@@ -3498,6 +3569,7 @@ async function handleCommand(env, message, command, isAdmin) {
             const uid = parseUserId(command.args);
             const extra = String(command.args || "").trim().slice(String(uid).length).trim();
             await setBlock(env, uid, true, extra || `Telegram /block 命令（管理员 ${chatId}）`);
+            await sendUserNoticeSafely(env, uid, "管理员已将你加入黑名单，后续消息不会被转发。", { userId: uid, stage: "block-command" });
             await tgSendMessage(env, chatId, `已封禁用户 ${uid}`);
         } else if (command.name === "unblock") {
             const uid = parseUserId(command.args);
@@ -3576,7 +3648,7 @@ async function relayUserMessage(env, message) {
     await upsertUser(env, user);
     if (await isBlocked(env, user.id)) return;
     if (!(await isVerified(env, user.id))) {
-        await sendVerificationPrompt(env, message.chat.id, user, "请先完成验证后再开始聊天。验证通过前，你发送的消息不会被转发。")
+        await sendVerificationPrompt(env, message.chat.id, user, "请先完成验证后再开始聊天。验证通过前，你发送的消息不会被转发。", { reuse: true, cooldownMs: VERIFY_PROMPT_COOLDOWN_MS })
             .catch((error) => logEvent(env, "warn", "failed to notify user", { userId: user.id, stage: "verification", error: String(error?.message || error) }));
         return;
     }
@@ -3807,6 +3879,15 @@ async function setBlock(env, userId, blocked, reason = "") {
         await env.DB.prepare("UPDATE users SET blocked=1, block_reason=?, blocked_at=?, updated_at=? WHERE user_id=?")
             .bind(String(reason || "").slice(0, 300), ts, ts, userId)
             .run();
+        // 先以观察档建立的指纹标签，在来源用户被拉黑后应升级为黑名单，
+        // 否则指纹自动拉黑永远不会命中。表不存在或旧 mock 环境忽略即可。
+        try {
+            await env.DB.prepare("UPDATE fingerprint_labels_v2 SET state='blacklist', updated_at=? WHERE source_user_id=? AND active=1 AND state='watch'")
+                .bind(ts, userId)
+                .run();
+        } catch (error) {
+            // 非关键路径，不能因为指纹表问题阻断封禁。
+        }
         return;
     }
     await env.DB.prepare("UPDATE users SET blocked=0, block_reason='', blocked_at='', updated_at=? WHERE user_id=?")
@@ -4018,6 +4099,12 @@ function verifyLinkForToken(env, token, request = null) {
     return `${base}/verify/${encodeURIComponent(String(token))}`;
 }
 
+async function latestPendingVerificationSession(env, userId) {
+    return env.DB.prepare(
+        "SELECT * FROM verification_sessions WHERE user_id=? AND status='pending' AND expires_at>? ORDER BY created_at DESC LIMIT 1",
+    ).bind(Number(userId), nowIso()).first();
+}
+
 async function createVerificationLink(env, from, chatId = null, request = null) {
     await ensureVerificationSchema(env);
     const token = randomToken();
@@ -4028,20 +4115,50 @@ async function createVerificationLink(env, from, chatId = null, request = null) 
     const languageCode = from.language_code || "";
     const ts = nowIso();
     const expiresAt = new Date(Date.now() + VERIFY_SESSION_HOURS * 60 * 60 * 1000).toISOString();
-    await env.DB.prepare(`INSERT INTO verification_sessions(token, user_id, chat_id, username, full_name, language_code, status, created_at, expires_at)
-VALUES(?,?,?,?,?,?,?,?,?)`)
-        .bind(token, userId, chatId ? Number(chatId) : userId, username, fullName, languageCode, "pending", ts, expiresAt)
+    // 新链接生成后，旧链接立即失效，避免同一用户同时存在多个可用 token。
+    await env.DB.prepare("UPDATE verification_sessions SET status='expired' WHERE user_id=? AND status='pending'")
+        .bind(userId)
+        .run();
+    await env.DB.prepare(`INSERT INTO verification_sessions(token, user_id, chat_id, username, full_name, language_code, status, created_at, expires_at, last_prompt_at)
+VALUES(?,?,?,?,?,?,?,?,?,?)`)
+        .bind(token, userId, chatId ? Number(chatId) : userId, username, fullName, languageCode, "pending", ts, expiresAt, "")
         .run();
     await env.DB.prepare(`INSERT INTO users(user_id, username, full_name, language_code, verification_status, verification_token, created_at, updated_at)
 VALUES(?,?,?,?,?,?,?,?)
-ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, full_name=excluded.full_name, language_code=excluded.language_code, verification_status='pending', verification_token=excluded.verification_token, updated_at=excluded.updated_at`)
+ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, full_name=excluded.full_name, language_code=excluded.language_code, verification_status=CASE WHEN verified=1 THEN 'verified' ELSE 'pending' END, verification_token=excluded.verification_token, updated_at=excluded.updated_at`)
         .bind(userId, username, fullName, languageCode, "pending", token, ts, ts)
         .run();
     return verifyLinkForToken(env, token, request);
 }
 
-async function sendVerificationPrompt(env, chatId, from, textValue) {
-    const link = await createVerificationLink(env, from, chatId);
+async function sendVerificationPrompt(env, chatId, from, textValue, options = {}) {
+    await ensureVerificationSchema(env);
+    const userId = Number(from.id ?? from.user_id);
+    let token = "";
+    let link = "";
+    if (options.reuse && userId) {
+        const existing = await latestPendingVerificationSession(env, userId);
+        if (existing) {
+            const lastPromptMs = Date.parse(existing.last_prompt_at || existing.created_at || "") || 0;
+            if (options.cooldownMs && Date.now() - lastPromptMs < options.cooldownMs) return;
+            token = String(existing.token || "");
+            if (!token) return;
+            const fullName = from.full_name || [from.first_name, from.last_name].filter(Boolean).join(" ") || String(userId);
+            await env.DB.prepare("UPDATE verification_sessions SET chat_id=?, username=?, full_name=?, language_code=? WHERE token=?")
+                .bind(chatId ? Number(chatId) : userId, from.username || "", fullName, from.language_code || "", token)
+                .run()
+                .catch(() => {});
+            link = verifyLinkForToken(env, token);
+        }
+    }
+    if (!token) {
+        link = await createVerificationLink(env, from, chatId);
+        if (!link) {
+            await tgSendMessage(env, chatId, "未配置 PUBLIC_BASE_URL，暂时无法生成验证链接。");
+            return;
+        }
+        token = decodeURIComponent(link.slice(link.lastIndexOf("/") + 1));
+    }
     if (!link) {
         await tgSendMessage(env, chatId, "未配置 PUBLIC_BASE_URL，暂时无法生成验证链接。");
         return;
@@ -4055,6 +4172,7 @@ async function sendVerificationPrompt(env, chatId, from, textValue) {
         },
         disable_web_page_preview: true,
     });
+    await env.DB.prepare("UPDATE verification_sessions SET last_prompt_at=? WHERE token=?").bind(nowIso(), token).run().catch(() => {});
 }
 
 async function getVerificationSession(env, token) {
@@ -4227,6 +4345,7 @@ async function handleCallbackQuery(env, query) {
     }
     if (action === "block") {
         await setBlock(env, userId, true, `Telegram 验证通知按钮拉黑（管理员 ${adminId}）`);
+        await sendUserNoticeSafely(env, userId, "管理员已将你加入黑名单，后续消息不会被转发。", { userId, stage: "block-callback" });
         await answerCallbackQuery(env, query.id, "已拉黑");
         await tgSendMessage(env, adminId, `已拉黑用户 ${userId}。`);
         return;
@@ -4549,6 +4668,13 @@ async function ensureVerificationSchema(env) {
             verified_at TEXT
         )`).run();
     }
+    if (!schemaObjects.has("table:login_attempts")) {
+        await env.DB.prepare(
+            "CREATE TABLE IF NOT EXISTS login_attempts (" +
+            "ip_hash TEXT NOT NULL, " +
+            "ts INTEGER NOT NULL)",
+        ).run();
+    }
     if (!schemaObjects.has("table:webrtc_identity_labels")) {
         await env.DB.prepare(
             "CREATE TABLE IF NOT EXISTS webrtc_identity_labels (" +
@@ -4647,6 +4773,9 @@ async function ensureVerificationSchema(env) {
         "admin_chat_id INTEGER",
         "admin_message_id INTEGER",
     ];
+    const verificationSessionColumns = [
+        "last_prompt_at TEXT DEFAULT ''",
+    ];
     const verificationColumns = [
         "http_ip TEXT DEFAULT ''",
         "http_ip_version TEXT DEFAULT ''",
@@ -4665,8 +4794,11 @@ async function ensureVerificationSchema(env) {
     ];
     await ensureColumns(env, "users", userColumns);
     await ensureColumns(env, "inbox_messages", inboxColumns);
+    await ensureColumns(env, "verification_sessions", verificationSessionColumns);
     await ensureColumns(env, "ip_verifications", verificationColumns);
     const indexes = [
+        { name: "idx_login_attempts_ts", sql: "CREATE INDEX IF NOT EXISTS idx_login_attempts_ts ON login_attempts(ts)" },
+        { name: "idx_login_attempts_key_ts", sql: "CREATE INDEX IF NOT EXISTS idx_login_attempts_key_ts ON login_attempts(ip_hash, ts)" },
         { name: "idx_users_topic", sql: "CREATE INDEX IF NOT EXISTS idx_users_topic ON users(topic_chat_id, topic_thread_id)" },
         { name: "idx_users_inbound_muted", sql: "CREATE INDEX IF NOT EXISTS idx_users_inbound_muted ON users(inbound_muted, updated_at DESC)" },
         { name: "idx_users_blocked", sql: "CREATE INDEX IF NOT EXISTS idx_users_blocked ON users(blocked, updated_at DESC)" },
@@ -4786,6 +4918,15 @@ export async function runPendingBroadcastBatch(env) {
     }
 }
 
+async function syncBroadcastCounts(env, broadcastId) {
+    await env.DB.prepare(
+        "UPDATE broadcasts SET " +
+        "sent_count=(SELECT COUNT(*) FROM broadcast_recipients WHERE broadcast_id=? AND status='sent'), " +
+        "failed_count=(SELECT COUNT(*) FROM broadcast_recipients WHERE broadcast_id=? AND status='failed'), " +
+        "updated_at=? WHERE id=?",
+    ).bind(Number(broadcastId), Number(broadcastId), nowIso(), Number(broadcastId)).run();
+}
+
 async function runBroadcastBatch(env, broadcast) {
     const cursor = Number(broadcast.cursor_user_id || 0);
     const rows = await env.DB.prepare(
@@ -4795,6 +4936,7 @@ async function runBroadcastBatch(env, broadcast) {
     const targets = (rows.results || []).map((row) => Number(row.user_id));
 
     if (!targets.length) {
+        await syncBroadcastCounts(env, broadcast.id);
         await finishBroadcast(env, broadcast);
         return;
     }
@@ -4804,34 +4946,67 @@ async function runBroadcastBatch(env, broadcast) {
     // 这时必须一条都不发 —— 2026-10-11 与 10-16 两次群发就是这样把同一批人各发了一遍，
     // 用户收到两条同样的通知；而且旧写法把计数和游标写在同一条 UPDATE 里，抢不到时计数一并被丢弃，
     // 那两次任务的失败数分别少报了 2 条和 3 条。
+    const lastTarget = targets[targets.length - 1];
     const claimed = await env.DB.prepare(
         "UPDATE broadcasts SET cursor_user_id=?, updated_at=? WHERE id=? AND cursor_user_id=? AND status='running'",
-    ).bind(targets[targets.length - 1], nowIso(), broadcast.id, cursor).run();
+    ).bind(lastTarget, nowIso(), broadcast.id, cursor).run();
 
     if (!claimed?.meta?.changes) {
         await logEvent(env, "warn", "broadcast cursor already advanced", { broadcastId: Number(broadcast.id), cursor });
         return;
     }
 
-    let sent = 0;
-    let failed = 0;
-    for (let i = 0; i < targets.length; i += 1) {
-        if (await sendBroadcastToUser(env, broadcast.id, targets[i], broadcast.content)) sent += 1;
-        else failed += 1;
-        if (i < targets.length - 1) await sleep(BROADCAST_BATCH_INTERVAL_MS);
+    // 本批因异常回滚游标后重试时，已经写入收件表的用户不能再次发送。
+    let alreadyRecorded = new Set();
+    try {
+        const doneRows = await env.DB.prepare(
+            "SELECT user_id FROM broadcast_recipients WHERE broadcast_id=? AND user_id>? AND user_id<=?",
+        ).bind(Number(broadcast.id), cursor, lastTarget).all();
+        alreadyRecorded = new Set((doneRows.results || []).map((row) => Number(row.user_id)));
+    } catch (error) {
+        // 读取失败不阻断发送；最坏情况是重试时重复发送个别用户。
     }
 
-    // 计数独立累加，不再带游标条件：认领之后这一批的成败只归本次执行，不会再被并发判断丢掉。
-    await env.DB.prepare(
-        "UPDATE broadcasts SET sent_count=sent_count+?, failed_count=failed_count+?, updated_at=? WHERE id=?",
-    ).bind(sent, failed, nowIso(), broadcast.id).run();
+    let cancelled = false;
+    try {
+        for (let i = 0; i < targets.length; i += 1) {
+            const userId = targets[i];
+            if (alreadyRecorded.has(userId)) continue;
+            const current = await env.DB.prepare("SELECT status FROM broadcasts WHERE id=?").bind(Number(broadcast.id)).first();
+            if (!current || current.status !== "running") {
+                cancelled = true;
+                break;
+            }
+            await sendBroadcastToUser(env, broadcast.id, userId, broadcast.content);
+            if (i < targets.length - 1) await sleep(BROADCAST_BATCH_INTERVAL_MS);
+        }
+    } catch (error) {
+        // 发送中途出错（如 D1 瞬断）：尽量把游标退回本批起点，下一轮会重试未完成的用户。
+        try {
+            await env.DB.prepare(
+                "UPDATE broadcasts SET cursor_user_id=?, updated_at=? WHERE id=? AND cursor_user_id=? AND status='running'",
+            ).bind(cursor, nowIso(), broadcast.id, lastTarget).run();
+        } catch (restoreError) {
+            // 回滚失败时保留现状，至少不让原始错误被吞掉。
+        }
+        try {
+            await syncBroadcastCounts(env, broadcast.id);
+        } catch (syncError) {
+            // 计数同步失败不覆盖原始错误。
+        }
+        throw error;
+    }
 
-    if (targets.length < BROADCAST_BATCH_SIZE) await finishBroadcast(env, broadcast);
+    // 计数直接从收件表重算，断点重试或中途失败后都不会少报/多报。
+    await syncBroadcastCounts(env, broadcast.id);
+    if (!cancelled && targets.length < BROADCAST_BATCH_SIZE) await finishBroadcast(env, broadcast);
 }
 
 async function finishBroadcast(env, broadcast) {
-    await env.DB.prepare("UPDATE broadcasts SET status='done', finished_at=?, updated_at=? WHERE id=? AND status='running'")
+    const finished = await env.DB.prepare("UPDATE broadcasts SET status='done', finished_at=?, updated_at=? WHERE id=? AND status='running'")
         .bind(nowIso(), nowIso(), broadcast.id).run();
+    // 只有本次确实把 running 改成 done 才通知；并发取消或重复调用都不能再发「已完成」。
+    if (!Number(finished?.meta?.changes || 0)) return;
     const row = await getBroadcast(env, broadcast.id);
     const failedCount = Number(row?.failed_count || broadcast.failed_count || 0);
     const lines = [
@@ -4937,20 +5112,19 @@ async function broadcastSave(request, env, ctx) {
     const safeAudience = audience === "verified" ? "verified" : "all";
 
     await ensureVerificationSchema(env);
-    const running = await env.DB.prepare("SELECT id FROM broadcasts WHERE status='running' ORDER BY id LIMIT 1").first();
-    if (running) {
-        return redirect(`/broadcast?error=${encodeURIComponent(`已有群发任务 #${running.id} 进行中，请先等它完成或取消。`)}`, request);
-    }
-
     const targetTotal = await broadcastAudienceCount(env, safeAudience);
     if (!targetTotal) return redirect("/broadcast?error=当前范围内没有可发送的用户。", request);
 
     const admins = await adminChatIds(env);
     const ts = nowIso();
+    // 单条 INSERT ... WHERE NOT EXISTS 原子检查并创建，避免两个并发提交同时建出 running 任务。
     const result = await env.DB.prepare(
         "INSERT INTO broadcasts(content, audience, target_total, cursor_user_id, sent_count, failed_count, status, preview_sent, created_by_user_id, created_at, updated_at) " +
-        "VALUES(?,?,?,0,0,0,'running',0,?,?,?)",
+        "SELECT ?,?,?,0,0,0,'running',0,?,?,? WHERE NOT EXISTS (SELECT 1 FROM broadcasts WHERE status='running')",
     ).bind(content, safeAudience, targetTotal, Number(admins[0] || 0), ts, ts).run();
+    if (!Number(result?.meta?.changes || 0)) {
+        return redirect(`/broadcast?error=${encodeURIComponent("已有群发任务进行中，请先等它完成或取消。")}`, request);
+    }
 
     const broadcastId = result?.meta?.last_row_id || 0;
     await logEvent(env, "info", "broadcast created", { broadcastId, audience: safeAudience, targetTotal });

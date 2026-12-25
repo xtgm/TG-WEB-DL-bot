@@ -74,7 +74,7 @@ Secrets 不要写进 `wrangler.toml`、README、GitHub 仓库或截图里，只�
 | `BOT_TOKEN` | `123456789:ABC_example` | 是 | Telegram Bot Token，Bot API 调用必须使用。 |
 | `PANEL_PASSWORD` | `your-strong-password` | 是 | Web 后台登录密码。 |
 | `PANEL_SECRET` | `random-long-session-secret` | 是 | Cookie Session 签名密钥，建议使用随机长字符串。 |
-| `TELEGRAM_SECRET_TOKEN` | `random-webhook-secret` | 强烈建议 | Telegram Webhook 请求头校验密钥，设置 Webhook 时要填同一个值。 |
+| `TELEGRAM_SECRET_TOKEN` | `random-webhook-secret` | 是 | Telegram Webhook 请求头校验密钥，设置 Webhook 时要填同一个值；未配置时 Webhook 会直接拒绝处理。 |
 | `TURNSTILE_SECRET_KEY` | `0x4AAAAA_secret_example` | 是 | Turnstile 服务端校验密钥。 |
 | `FINGERPRINT_HMAC_KEY` | `random-32-byte-or-longer-secret` | 强烈建议 | V2 指纹哈希专用密钥。建议首次启用时生成并长期保持不变；更换后旧指纹参考档案需要重新标记。未配置时功能仍可运行，但会退化为带域隔离的 SHA-256。 |
 | `PANEL_USER` | `admin` | 否 | Web 后台用户名，不设置时默认 `admin`。 |
@@ -1113,7 +1113,7 @@ npm run db:upgrade:fingerprint-v2
 - 普通变量和敏感值都放 Cloudflare Dashboard，`wrangler.toml` 不写 `[vars]`，避免部署时把线上配置覆盖成空值。
 - `PANEL_SECRET` 建议使用随机长字符串。
 - D1 Binding 名称必须是 `DB`，不要改成其他名称。
-- `TELEGRAM_SECRET_TOKEN` 建议使用随机字符串，并在设置 Webhook 时同步传入。
+- `TELEGRAM_SECRET_TOKEN` 必须使用随机字符串，并在设置 Webhook 时同步传入；未配置时 Webhook 端点会 fail-closed 返回 500。
 - 使用话题模式时，`TOPIC_GROUP_ID` 必须是开启 Topics/Forum 的超级群 ID，且 Bot 需要创建话题和发送消息权限。
 - Turnstile Widget 的 Hostname 要包含 Workers、Pages 或自定义域名。
 - 管理员 Chat ID 示例可用 `123456789`，正式部署要换成真实管理员 ID。

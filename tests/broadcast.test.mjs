@@ -59,6 +59,10 @@ function makeDb(state) {
                     if (sql.includes("SELECT * FROM broadcasts WHERE id=?")) {
                         return state.broadcasts.find((b) => b.id === Number(bindings[0])) || null;
                     }
+                    if (sql.includes("SELECT status FROM broadcasts WHERE id=?")) {
+                        const b = state.broadcasts.find((x) => x.id === Number(bindings[0]));
+                        return b ? { status: b.status } : null;
+                    }
                     if (sql.includes("SELECT COUNT(*) FROM users")) {
                         const onlyVerified = sql.includes("verified=1");
                         return {
@@ -86,6 +90,14 @@ function makeDb(state) {
                                 .map((u) => ({ user_id: u.user_id })),
                         };
                     }
+                    if (sql.includes("SELECT user_id FROM broadcast_recipients WHERE broadcast_id=?")) {
+                        const [broadcastId, min, max] = bindings;
+                        return {
+                            results: state.recipients
+                                .filter((r) => Number(r.broadcastId) === Number(broadcastId) && r.userId > Number(min) && r.userId <= Number(max))
+                                .map((r) => ({ user_id: r.userId })),
+                        };
+                    }
                     if (sql.includes("FROM broadcast_recipients")) return { results: [] };
                     if (sql.includes("FROM broadcasts b")) return { results: state.broadcasts.slice().reverse() };
                     throw new Error("unexpected query: " + sql);
@@ -93,6 +105,9 @@ function makeDb(state) {
                 async run() {
                     if (sql.includes("INSERT OR REPLACE INTO broadcast_recipients")) {
                         const [broadcastId, userId, status, messageId, error] = bindings;
+                        if (state.failRecipientUser && Number(userId) === Number(state.failRecipientUser)) {
+                            throw new Error("simulated D1 write failure");
+                        }
                         state.recipients.push({ broadcastId, userId, status, messageId, error });
                         return { meta: { changes: 1 } };
                     }
@@ -106,20 +121,21 @@ function makeDb(state) {
                         b.cursor_user_id = Number(cursor);
                         return { meta: { changes: 1 } };
                     }
-                    if (sql.includes("UPDATE broadcasts SET sent_count=sent_count+?")) {
-                        // 计数累加：认领之后本批的成败单独累加，不带游标条件。
-                        const [sent, failed, , id] = bindings;
+                    if (sql.includes("UPDATE broadcasts SET sent_count=(SELECT COUNT(*)")) {
+                        // 计数从收件表重算：断点重试或中途失败后都不会少报/多报。
+                        const [sentBroadcastId, failedBroadcastId, , id] = bindings;
                         const b = state.broadcasts.find((x) => x.id === Number(id));
                         if (!b) return { meta: { changes: 0 } };
-                        b.sent_count += Number(sent);
-                        b.failed_count += Number(failed);
+                        b.sent_count = state.recipients.filter((r) => Number(r.broadcastId) === Number(sentBroadcastId) && r.status === "sent").length;
+                        b.failed_count = state.recipients.filter((r) => Number(r.broadcastId) === Number(failedBroadcastId) && r.status === "failed").length;
                         return { meta: { changes: 1 } };
                     }
                     if (sql.includes("UPDATE broadcasts SET status='done'")) {
                         const id = Number(bindings[2]);
                         const b = state.broadcasts.find((x) => x.id === id);
-                        if (b && b.status === "running") b.status = "done";
-                        return { meta: { changes: b ? 1 : 0 } };
+                        const wasRunning = b && b.status === "running";
+                        if (wasRunning) b.status = "done";
+                        return { meta: { changes: wasRunning ? 1 : 0 } };
                     }
                     if (sql.includes("CREATE TABLE") || sql.includes("CREATE INDEX") || sql.includes("ALTER TABLE")) {
                         return { meta: { changes: 0 } };
@@ -383,9 +399,12 @@ async function sha256HexForTest(value) {
     return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+const PANEL_USER = "admin";
+const PANEL_SECRET = "test-broadcast-panel-secret";
+
 async function panelRequest(path) {
-    // worker.js 用 PANEL_USER|PANEL_SECRET 的 sha256 作为会话 token，用默认值构造一条合法 Cookie。
-    const token = await sha256HexForTest("admin|dev-secret-change-me");
+    // worker.js 用 PANEL_USER|PANEL_SECRET 的 sha256 作为会话 token。
+    const token = await sha256HexForTest(PANEL_USER + "|" + PANEL_SECRET);
     return new Request(`https://example.com${path}`, { headers: { cookie: `tg_dualbot_session=${token}` } });
 }
 
@@ -394,7 +413,7 @@ await ok("没有进行中任务时，页面渲染表单、范围人数和预览�
     users[1].verified = 1;
     users[3].verified = 1;
     const state = makeState(users);
-    const env = { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" };
+    const env = { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token", PANEL_USER, PANEL_SECRET };
 
     const response = await handleRequest(await panelRequest("/broadcast"), env, {});
     assert.equal(response.status, 200);
@@ -424,7 +443,7 @@ await ok("有进行中任务时，页面显示进度并隐藏发送表单，避�
         created_at: "2026-01-01T00:00:00Z",
         updated_at: "2026-01-01T00:00:00Z",
     });
-    const env = { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" };
+    const env = { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token", PANEL_USER, PANEL_SECRET };
 
     const response = await handleRequest(await panelRequest("/broadcast"), env, {});
     assert.equal(response.status, 200);
@@ -437,6 +456,104 @@ await ok("有进行中任务时，页面显示进度并隐藏发送表单，避�
     assert.ok(body.includes("进行中的内容"));
     // 表单不出现，同一时间只能有一个任务在跑。
     assert.ok(!body.includes('formaction="/broadcast/preview"'));
+});
+
+await ok("发送中途任务被取消：停止后续发送，且不会发完成通知", async () => {
+    const users = buildUsers(5);
+    const state = makeState(users);
+    state.broadcasts.push({
+        id: 10,
+        content: "中途取消",
+        audience: "all",
+        target_total: 5,
+        cursor_user_id: 0,
+        sent_count: 0,
+        failed_count: 0,
+        status: "running",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    });
+    const sentIds = [];
+    const baseFetch = makeFetch(new Set(), sentIds);
+    globalThis.fetch = async (url, options) => {
+        const response = await baseFetch(url, options);
+        const payload = JSON.parse(options.body);
+        if (Number(payload.chat_id) === 1001) state.broadcasts[0].status = "cancelled";
+        return response;
+    };
+
+    await runOnce(state, { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" });
+
+    assert.deepEqual(sentIds, [1001], "取消后不应继续发送剩余用户，也不应通知管理员");
+    assert.equal(state.broadcasts[0].status, "cancelled");
+    assert.equal(state.broadcasts[0].sent_count, 1);
+});
+
+await ok("收尾 UPDATE 未命中（并发取消）时不发完成通知", async () => {
+    const users = buildUsers(2);
+    const state = makeState(users);
+    state.broadcasts.push({
+        id: 11,
+        content: "并发取消",
+        audience: "all",
+        target_total: 2,
+        cursor_user_id: 0,
+        sent_count: 0,
+        failed_count: 0,
+        status: "running",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    });
+    const sentIds = [];
+    globalThis.fetch = makeFetch(new Set(), sentIds);
+    const db = makeDb(state);
+    const originalPrepare = db.prepare.bind(db);
+    db.prepare = (sqlValue) => {
+        const statement = originalPrepare(sqlValue);
+        if (String(sqlValue).includes("UPDATE broadcasts SET status='done'")) {
+            statement.run = async () => ({ meta: { changes: 0 } });
+        }
+        return statement;
+    };
+
+    await runOnce(state, { DB: db, ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" });
+
+    assert.deepEqual(sentIds, [1001, 1002], "只发给目标用户，不包含管理员完成通知");
+});
+
+await ok("发送中途 D1 写失败：游标回滚，下一轮补发剩余用户并完成", async () => {
+    const users = buildUsers(3);
+    const state = makeState(users);
+    state.broadcasts.push({
+        id: 12,
+        content: "断点续发",
+        audience: "all",
+        target_total: 3,
+        cursor_user_id: 0,
+        sent_count: 0,
+        failed_count: 0,
+        status: "running",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+    });
+    const sentIds = [];
+    globalThis.fetch = makeFetch(new Set(), sentIds);
+    state.failRecipientUser = 1002;
+
+    await runOnce(state, { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" });
+
+    assert.equal(state.broadcasts[0].cursor_user_id, 0, "失败后游标应回滚到本批起点");
+    assert.equal(state.broadcasts[0].status, "running");
+    assert.ok(state.logs.some((entry) => entry.message === "failed to run broadcast batch"));
+
+    state.failRecipientUser = 0;
+    sentIds.length = 0;
+    await runOnce(state, { DB: makeDb(state), ADMIN_CHAT_IDS: String(ADMIN_ID), BOT_TOKEN: "test-token" });
+
+    assert.deepEqual(sentIds.filter((id) => id !== ADMIN_ID), [1002, 1003], "已记录成功的 1001 不重复发送");
+    assert.equal(state.broadcasts[0].status, "done");
+    assert.equal(state.broadcasts[0].sent_count, 3);
+    assert.equal(state.broadcasts[0].failed_count, 0);
 });
 
 globalThis.fetch = originalFetch;
