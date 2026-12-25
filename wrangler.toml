@@ -11,6 +11,22 @@ keep_vars = true
 [triggers]
 crons = ["* * * * *"]
 
+# 显式声明可观测性配置：wrangler deploy（包括 GitHub Workers Builds）在配置缺失时
+# 会把 Workers 日志 / 追踪设置重置为关闭，这里固定为开启并保留到 Workers 仪表板。
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
 # D1 绑定。database_id 直接写死在这里：
 # 之前靠 Dashboard 构建命令里的 sed 从环境变量注入，一旦那条命令丢了（2026-10-16 就丢过一次），
 # 占位符原样带到部署请求，报 10021 构建失败。写死之后部署只依赖本文件，链路不再有第二个环节。
