@@ -299,4 +299,30 @@ function updateMessage(updateId, text, userId = 12345) {
     }
 }
 
+// 6. 编辑消息事件直接忽略：不能重复转发，也不能触发刷屏闸。
+{
+    const state = makeState({ verified: 1, verification_status: "verified" });
+    const env = { ADMIN_CHAT_IDS: "999", BOT_TOKEN: "test-bot", DB: makeDb(state) };
+    let fetchCalls = 0;
+    globalThis.fetch = async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    try {
+        await handleTelegramUpdate(env, {
+            update_id: 99,
+            edited_message: {
+                message_id: 5,
+                chat: { id: 12345, type: "private" },
+                from: { id: 12345, username: "mock_user", first_name: "Mock" },
+                text: "编辑后的内容",
+            },
+        });
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+    assert.equal(fetchCalls, 0, "edited_message 不应触发转发或回复");
+    assert.equal(state.updates.size, 0, "edited_message 不应占用 update 处理");
+}
+
 console.log("hardening tests passed");

@@ -52,9 +52,13 @@ export default {
             return new Response("Internal Server Error", { status: 500 });
         }
     },
-    // Cron 只做一件事：推进还没发完的群发任务。没有进行中的任务时直接返回。
+    // Cron 推进还没发完的群发任务；每天 UTC 03:00 顺带清理过期数据，避免 D1 表无限增长。
     async scheduled(event, env, ctx) {
-        await ctx.waitUntil(runPendingBroadcastBatch(env));
+        ctx.waitUntil(runPendingBroadcastBatch(env));
+        const now = new Date(Number(event?.scheduledTime) || Date.now());
+        if (now.getUTCHours() === 3 && now.getUTCMinutes() === 0) {
+            ctx.waitUntil(cleanupOldData(env));
+        }
     },
 };
 
@@ -218,6 +222,19 @@ function isSameOriginPost(request) {
     } catch (error) {
         return false;
     }
+}
+
+function pageWindow(request, total, pageSize) {
+    const pages = Math.max(1, Math.ceil(Math.max(0, total) / pageSize));
+    const raw = Number.parseInt(new URL(request.url).searchParams.get("page") || "1", 10);
+    const page = Number.isFinite(raw) ? Math.min(pages, Math.max(1, raw)) : 1;
+    return { page, pages, offset: (page - 1) * pageSize };
+}
+
+function pagerHtml(basePath, page, pages, total) {
+    const prev = page > 1 ? `<a class="btn" href="${basePath}?page=${page - 1}">上一页</a>` : '<button class="ghost" type="button" disabled>上一页</button>';
+    const next = page < pages ? `<a class="btn" href="${basePath}?page=${page + 1}">下一页</a>` : '<button class="ghost" type="button" disabled>下一页</button>';
+    return `<div class="actions" style="justify-content:space-between;align-items:center;margin-top:12px">${prev}<span class="muted">共 ${Number(total || 0)} 条 · 第 ${page}/${pages} 页</span>${next}</div>`;
 }
 
 function text(body, status = 200) {
@@ -1422,7 +1439,10 @@ function identityCell(fullName, userId, username, extraLines = []) {
 }
 
 async function inboxPage(request, env) {
-    const rows = await env.DB.prepare("SELECT * FROM inbox_messages ORDER BY id DESC LIMIT 200").all();
+    const pageSize = 200;
+    const total = Number((await env.DB.prepare("SELECT COUNT(*) AS c FROM inbox_messages").first())?.c || 0);
+    const { page, pages, offset } = pageWindow(request, total, pageSize);
+    const rows = await env.DB.prepare("SELECT * FROM inbox_messages ORDER BY id DESC LIMIT ? OFFSET ?").bind(pageSize, offset).all();
     const bodyRows = (rows.results || []).map((r) => {
         const status = r.direction === "out" ? "已回复" : r.error?.startsWith("spam:") ? "已拦截" : r.forwarded ? "已转发" : "未转发";
         const cls = status === "未转发" || status === "已拦截" ? "red" : "green";
@@ -1439,7 +1459,7 @@ async function inboxPage(request, env) {
 <td data-label="操作"><div class="row-actions" style="grid-template-columns:minmax(0,1fr);margin-top:0"><a class="btn primary" href="/inbox/${r.id}/reply">回复</a>${retry}</div></td>
 </tr>`;
     }).join("");
-    return html(layout("收件箱", `<div class="card"><div class="toolbar"><div><h2>双向消息记录</h2><p class="muted">用户入站消息、Telegram 话题回复、管理员私聊回复、Web 后台回复都会记录在这里，四条通道共用同一份记录。</p></div></div><div class="table-wrap responsive-wrap" style="--table-min:1040px" tabindex="0" aria-label="双向消息记录，可横向滚动"><table class="inbox-table responsive-table"><caption class="sr-only">双向消息记录</caption><thead><tr><th scope="col">ID / 状态</th><th scope="col">用户</th><th scope="col">方向 / 来源</th><th scope="col">内容 / 错误</th><th scope="col">操作</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="5" class="muted">暂无消息记录。</td></tr>'}</tbody></table></div></div>`));
+    return html(layout("收件箱", `<div class="card"><div class="toolbar"><div><h2>双向消息记录</h2><p class="muted">用户入站消息、Telegram 话题回复、管理员私聊回复、Web 后台回复都会记录在这里，四条通道共用同一份记录。</p></div></div><div class="table-wrap responsive-wrap" style="--table-min:1040px" tabindex="0" aria-label="双向消息记录，可横向滚动"><table class="inbox-table responsive-table"><caption class="sr-only">双向消息记录</caption><thead><tr><th scope="col">ID / 状态</th><th scope="col">用户</th><th scope="col">方向 / 来源</th><th scope="col">内容 / 错误</th><th scope="col">操作</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="5" class="muted">暂无消息记录。</td></tr>'}</tbody></table></div>${pagerHtml("/inbox", page, pages, total)}</div>`));
 }
 
 async function inboxReplyPage(request, env, id) {
@@ -1467,7 +1487,7 @@ async function inboxReplySave(request, env, id) {
 
 async function retryInbox(request, env, id) {
     const row = await getInboxMessage(env, id);
-    if (!row || row.direction !== "in") return redirect("/inbox", request);
+    if (!row || row.direction !== "in" || row.forwarded) return redirect("/inbox", request);
     try {
         await relayInboxByMode(env, row);
     } catch (error) {
@@ -1504,7 +1524,10 @@ function userActionGrid(u) {
 
 async function usersPage(request, env) {
     await ensureVerificationSchema(env);
-    const rows = await env.DB.prepare(USER_WITH_IDENTITY_SELECT + " ORDER BY u.updated_at DESC LIMIT 300").all();
+    const pageSize = 200;
+    const total = Number((await env.DB.prepare("SELECT COUNT(*) AS c FROM users").first())?.c || 0);
+    const { page, pages, offset } = pageWindow(request, total, pageSize);
+    const rows = await env.DB.prepare(USER_WITH_IDENTITY_SELECT + " ORDER BY u.updated_at DESC LIMIT ? OFFSET ?").bind(pageSize, offset).all();
     const bodyRows = (rows.results || []).map((u) => {
         const status = u.blocked
             ? '<span class="badge red">已封禁</span>'
@@ -1544,7 +1567,7 @@ async function usersPage(request, env) {
 </td>
 </tr>`;
     }).join("");
-    return html(layout("用户管理", `<div class="card"><h2>用户管理</h2><p class="muted">展示已私聊过 Bot 的用户、验证状态、IPv4/IPv6、UDP WebRTC、设备系统、话题绑定、封禁与静默隔离状态和标签 / 备注。封禁与隔离的原因记录见「名单管理」页。</p><div class="table-wrap responsive-wrap" style="--table-min:1420px" tabindex="0" aria-label="机器人用户管理，可横向滚动"><table class="users-table responsive-table"><caption class="sr-only">机器人用户管理</caption><thead><tr><th scope="col">用户</th><th scope="col">状态</th><th scope="col">公网 HTTP 信息</th><th scope="col">UDP / WebRTC / 指纹</th><th scope="col">话题</th><th scope="col">标签 / 备注</th><th scope="col">操作</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="7" class="muted">暂无用户记录。</td></tr>'}</tbody></table></div></div>`));
+    return html(layout("用户管理", `<div class="card"><h2>用户管理</h2><p class="muted">展示已私聊过 Bot 的用户、验证状态、IPv4/IPv6、UDP WebRTC、设备系统、话题绑定、封禁与静默隔离状态和标签 / 备注。封禁与隔离的原因记录见「名单管理」页。</p><div class="table-wrap responsive-wrap" style="--table-min:1420px" tabindex="0" aria-label="机器人用户管理，可横向滚动"><table class="users-table responsive-table"><caption class="sr-only">机器人用户管理</caption><thead><tr><th scope="col">用户</th><th scope="col">状态</th><th scope="col">公网 HTTP 信息</th><th scope="col">UDP / WebRTC / 指纹</th><th scope="col">话题</th><th scope="col">标签 / 备注</th><th scope="col">操作</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="7" class="muted">暂无用户记录。</td></tr>'}</tbody></table></div>${pagerHtml("/users", page, pages, total)}</div>`));
 }
 
 async function userNoteSave(request, env, userId) {
@@ -1665,6 +1688,12 @@ async function userDelete(request, env, userId) {
         env.DB.prepare("DELETE FROM broadcast_recipients WHERE user_id=?").bind(userId),
         env.DB.prepare("DELETE FROM users WHERE user_id=?").bind(userId),
     ]);
+    // 旧版指纹表已不再使用；存在时顺手清理，避免删除用户后残留历史记录。
+    try {
+        await env.DB.prepare("DELETE FROM device_fingerprint_profiles WHERE user_id=?").bind(userId).run();
+    } catch (error) {
+        // 新库没有这张旧表，忽略即可。
+    }
     return redirect("/users", request);
 }
 
@@ -1753,7 +1782,10 @@ async function rulesSave(request, env) {
 
 async function verificationsPage(request, env) {
     await ensureVerificationSchema(env);
-    const rows = await env.DB.prepare("SELECT v.*, u.full_name, u.username FROM ip_verifications v LEFT JOIN users u ON u.user_id=v.user_id ORDER BY v.id DESC LIMIT 300").all();
+    const pageSize = 200;
+    const total = Number((await env.DB.prepare("SELECT COUNT(*) AS c FROM ip_verifications").first())?.c || 0);
+    const { page, pages, offset } = pageWindow(request, total, pageSize);
+    const rows = await env.DB.prepare("SELECT v.*, u.full_name, u.username FROM ip_verifications v LEFT JOIN users u ON u.user_id=v.user_id ORDER BY v.id DESC LIMIT ? OFFSET ?").bind(pageSize, offset).all();
     const bodyRows = (rows.results || []).map((r) => {
         const http = lineCell([
             `HTTP: ${r.http_ip || r.ip || "-"}`,
@@ -1781,7 +1813,7 @@ async function verificationsPage(request, env) {
 <td data-label="时间">${tableTime(r.created_at)}</td>
 </tr>`;
     }).join("");
-    return html(layout("CF 验证记录", `<div class="card"><h2>CF 验证记录</h2><p class="muted">访客通过 Cloudflare Turnstile 后会记录 HTTP IPv4/IPv6、UDP WebRTC IPv4/IPv6、ASN、设备系统和 User-Agent。验证入口使用一次性 token 关联 Telegram 用户。</p><div class="table-wrap responsive-wrap" style="--table-min:1300px" tabindex="0" aria-label="Cloudflare 验证记录，可横向滚动"><table class="verifications-table responsive-table"><caption class="sr-only">Cloudflare 验证记录</caption><thead><tr><th scope="col">ID</th><th scope="col">用户</th><th scope="col">公网 HTTP</th><th scope="col">UDP / WebRTC</th><th scope="col">设备 / User-Agent</th><th scope="col">时间</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="6" class="muted">暂无验证记录。</td></tr>'}</tbody></table></div></div>`));
+    return html(layout("CF 验证记录", `<div class="card"><h2>CF 验证记录</h2><p class="muted">访客通过 Cloudflare Turnstile 后会记录 HTTP IPv4/IPv6、UDP WebRTC IPv4/IPv6、ASN、设备系统和 User-Agent。验证入口使用一次性 token 关联 Telegram 用户。</p><div class="table-wrap responsive-wrap" style="--table-min:1300px" tabindex="0" aria-label="Cloudflare 验证记录，可横向滚动"><table class="verifications-table responsive-table"><caption class="sr-only">Cloudflare 验证记录</caption><thead><tr><th scope="col">ID</th><th scope="col">用户</th><th scope="col">公网 HTTP</th><th scope="col">UDP / WebRTC</th><th scope="col">设备 / User-Agent</th><th scope="col">时间</th></tr></thead><tbody>${bodyRows || '<tr><td data-span="full" colspan="6" class="muted">暂无验证记录。</td></tr>'}</tbody></table></div>${pagerHtml("/verifications", page, pages, total)}</div>`));
 }
 
 async function settingsPage(request, env) {
@@ -1817,7 +1849,7 @@ async function settingsPage(request, env) {
 <div class="card"><h2>Cloudflare Secrets 状态</h2>
 <div class="table-wrap responsive-wrap" style="--table-min:620px" tabindex="0" aria-label="Cloudflare Secrets 配置状态，可横向滚动"><table class="secrets-table responsive-table"><caption class="sr-only">Cloudflare Secrets 配置状态</caption><thead><tr><th scope="col">名称</th><th scope="col">状态</th><th scope="col">说明</th></tr></thead><tbody>
 ${secretRow("BOT_TOKEN", env.BOT_TOKEN, "Telegram Bot Token，调用 Bot API 必需", true)}
-${secretRow("PANEL_PASSWORD", env.PANEL_PASSWORD, "Web 后台登录密码，未配置时使用默认值，务必设置", true)}
+${secretRow("PANEL_PASSWORD", env.PANEL_PASSWORD, "Web 后台登录密码，未配置时后台无法登录，务必设置", true)}
 ${secretRow("PANEL_SECRET", env.PANEL_SECRET, "登录 Cookie 的签名密钥，修改后所有登录会话失效", true)}
 ${secretRow("TELEGRAM_SECRET_TOKEN", env.TELEGRAM_SECRET_TOKEN, "Telegram Webhook 校验令牌，防止伪造 Webhook 请求", false)}
 ${secretRow("TURNSTILE_SECRET_KEY", env.TURNSTILE_SECRET_KEY, "Cloudflare Turnstile 服务端密钥，验证门禁必需", true)}
@@ -2927,6 +2959,7 @@ async function telegramWebhook(request, env) {
 }
 
 export async function handleTelegramUpdate(env, update) {
+    if (update?.edited_message && !update?.message) return;
     if (await isSilentlyIsolatedPrivateUpdate(env, update)) return;
     const updateId = Number(update?.update_id);
     const trackUpdate = update?.update_id !== undefined && Number.isSafeInteger(updateId);
@@ -2957,7 +2990,9 @@ async function processTelegramUpdate(env, update) {
         await handleCallbackQuery(env, update.callback_query);
         return;
     }
-    const message = update.message || update.edited_message;
+    // 只处理新消息。edited_message 如果按新消息转发，用户/管理员编辑一次就会重复发送一次，
+    // 还可能被重复内容闸误判成刷屏，所以编辑事件直接忽略。
+    const message = update.message;
     if (!message || !message.chat) return;
     const chatId = Number(message.chat.id);
     const textValue = message.text || "";
@@ -3712,9 +3747,10 @@ function formatUserInfo(row) {
 
 async function relayUserMessage(env, message) {
     const user = message.from || {};
+    const existing = await getUser(env, user.id);
+    if (existing?.blocked) return;
     await upsertUser(env, user);
-    if (await isBlocked(env, user.id)) return;
-    if (!(await isVerified(env, user.id))) {
+    if (!existing?.verified) {
         await sendVerificationPrompt(env, message.chat.id, user, "请先完成验证后再开始聊天。验证通过前，你发送的消息不会被转发。", { reuse: true, cooldownMs: VERIFY_PROMPT_COOLDOWN_MS })
             .catch((error) => logEvent(env, "warn", "failed to notify user", { userId: user.id, stage: "verification", error: String(error?.message || error) }));
         return;
@@ -3742,19 +3778,21 @@ async function relayUserMessage(env, message) {
     }
     const inboxId = await createInboxMessage(env, message);
     const hits = await spamHits(env, textValue);
-    const autoBlock = await getSetting(env, "spam_auto_block", "true");
-    if (hits.length && autoBlock !== "false") {
-        await setBlock(env, user.id, true, `广告关键词自动拉黑：${hits.join("、")}`);
-        await markInboxError(env, inboxId, `spam: ${hits.join(", ")}`);
-        const spamNotice = `[垃圾消息已拉黑]\nuser_id: <code>${user.id}</code>\n命中：${h(hits.join(", "))}\n内容：${h(textValue.slice(0, 300))}`;
-        await notifyAdmins(env, spamNotice);
-        // 纯 topic 模式下 notifyAdmins 会跳过，改往该用户已有话题补一条，避免自动拉黑无人知情。
-        if (!(await webRelayEnabled(env))) {
-            const posted = await postToExistingUserTopic(env, Number(user.id), `[垃圾消息已拉黑]\nuser_id: ${user.id}\n命中：${hits.join(", ")}\n内容：${textValue.slice(0, 300)}`);
-            if (!posted) await notifyAdmins(env, spamNotice, {}, { force: true });
+    if (hits.length) {
+        const autoBlock = await getSetting(env, "spam_auto_block", "true");
+        if (autoBlock !== "false") {
+            await setBlock(env, user.id, true, `广告关键词自动拉黑：${hits.join("、")}`);
+            await markInboxError(env, inboxId, `spam: ${hits.join(", ")}`);
+            const spamNotice = `[垃圾消息已拉黑]\nuser_id: <code>${user.id}</code>\n命中：${h(hits.join(", "))}\n内容：${h(textValue.slice(0, 300))}`;
+            await notifyAdmins(env, spamNotice);
+            // 纯 topic 模式下 notifyAdmins 会跳过，改往该用户已有话题补一条，避免自动拉黑无人知情。
+            if (!(await webRelayEnabled(env))) {
+                const posted = await postToExistingUserTopic(env, Number(user.id), `[垃圾消息已拉黑]\nuser_id: ${user.id}\n命中：${hits.join(", ")}\n内容：${textValue.slice(0, 300)}`);
+                if (!posted) await notifyAdmins(env, spamNotice, {}, { force: true });
+            }
+            await sendUserNoticeSafely(env, message.chat.id, "消息已被系统拦截。", { userId: user.id, stage: "spam" });
+            return;
         }
-        await sendUserNoticeSafely(env, message.chat.id, "消息已被系统拦截。", { userId: user.id, stage: "spam" });
-        return;
     }
     const row = await getInboxMessage(env, inboxId);
     try {
@@ -4096,10 +4134,16 @@ async function spamHits(env, textValue) {
 // 能连续刷十几个小时不被拦，所以长窗口这一档是必需的。
 // 表按长窗口清理、短窗口计数带 ts 条件筛，否则短窗口的清理会把长窗口的记录一起删掉。
 async function rateLimited(env, userId) {
-    const windowSeconds = Number(await getSetting(env, "rate_window_seconds", "10"));
-    const maxMessages = Number(await getSetting(env, "rate_max_messages", "4"));
-    const longWindowSeconds = Number(await getSetting(env, "rate_long_window_seconds", "3600"));
-    const longMaxMessages = Number(await getSetting(env, "rate_long_max_messages", "30"));
+    const cfg = await getSettings(env, {
+        rate_window_seconds: "10",
+        rate_max_messages: "4",
+        rate_long_window_seconds: "3600",
+        rate_long_max_messages: "30",
+    });
+    const windowSeconds = Number(cfg.rate_window_seconds);
+    const maxMessages = Number(cfg.rate_max_messages);
+    const longWindowSeconds = Number(cfg.rate_long_window_seconds);
+    const longMaxMessages = Number(cfg.rate_long_max_messages);
     const now = Math.floor(Date.now() / 1000);
     await env.DB.prepare("DELETE FROM rate_events WHERE user_id=? AND ts<?").bind(userId, now - longWindowSeconds).run();
     await env.DB.prepare("INSERT INTO rate_events(user_id, ts) VALUES(?, ?)").bind(userId, now).run();
@@ -4114,16 +4158,32 @@ async function rateLimited(env, userId) {
 async function repetitiveSpamCount(env, userId, textValue) {
     const text = String(textValue || "").trim();
     if (text.length < 2) return 0;
-    const windowMinutes = Number(await getSetting(env, "repeat_window_minutes", "60"));
-    const maxRepeat = Number(await getSetting(env, "repeat_max_messages", "5"));
+    const cfg = await getSettings(env, { repeat_window_minutes: "60", repeat_max_messages: "5" });
+    const windowMinutes = Number(cfg.repeat_window_minutes);
+    const maxRepeat = Number(cfg.repeat_max_messages);
     const since = new Date(Date.now() - windowMinutes * 60 * 1000).toISOString();
-    const count = await scalar(env, "SELECT COUNT(*) AS repeat_hits FROM inbox_messages WHERE user_id=? AND text=? AND created_at>=?", userId, text, since);
+    const count = await scalar(env, "SELECT COUNT(*) AS repeat_hits FROM inbox_messages WHERE user_id=? AND direction='in' AND text=? AND created_at>=?", userId, text, since);
     return count >= maxRepeat ? count : 0;
 }
 
 async function getSetting(env, key, fallback = "") {
     const row = await env.DB.prepare("SELECT value FROM settings WHERE key=?").bind(key).first();
     return row?.value ?? fallback;
+}
+
+async function getSettings(env, defaults) {
+    const keys = Object.keys(defaults);
+    if (!keys.length) return { ...defaults };
+    const placeholders = keys.map(() => "?").join(",");
+    const rows = await env.DB.prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`).bind(...keys).all();
+    const result = { ...defaults };
+    for (const row of rows.results || []) {
+        const key = String(row.key);
+        if (Object.prototype.hasOwnProperty.call(result, key) && row.value !== null && row.value !== undefined) {
+            result[key] = row.value;
+        }
+    }
+    return result;
 }
 
 function setSettingStatement(env, key, value) {
@@ -4150,6 +4210,24 @@ async function logEvent(env, level, message, data = {}) {
             .run();
     } catch (error) {
         console.error("failed to write log", error);
+    }
+}
+
+async function cleanupOldData(env) {
+    try {
+        await ensureVerificationSchema(env);
+        const now = Date.now();
+        const oldIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+        const updateCutoff = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+        const oldEpoch = Math.floor(now / 1000) - 7 * 24 * 60 * 60;
+        await env.DB.batch([
+            env.DB.prepare("DELETE FROM telegram_updates WHERE received_at<?").bind(updateCutoff),
+            env.DB.prepare("DELETE FROM verification_sessions WHERE expires_at<?").bind(oldIso),
+            env.DB.prepare("DELETE FROM panel_sessions WHERE expires_at<?").bind(oldIso),
+            env.DB.prepare("DELETE FROM login_attempts WHERE ts<?").bind(oldEpoch),
+        ]);
+    } catch (error) {
+        console.error("failed to clean old data", error);
     }
 }
 
@@ -4950,7 +5028,7 @@ async function getBroadcast(env, id) {
 
 async function getRunningBroadcast(env) {
     await ensureVerificationSchema(env);
-    return env.DB.prepare("SELECT * FROM broadcasts WHERE status='running' ORDER BY id DESC LIMIT 1").first();
+    return env.DB.prepare("SELECT * FROM broadcasts WHERE status='running' ORDER BY id ASC LIMIT 1").first();
 }
 
 async function broadcastHistory(env, limit = 10) {

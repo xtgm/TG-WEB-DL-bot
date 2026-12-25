@@ -324,6 +324,7 @@ const inboundEnv = {
                 },
                 async all() {
                     if (sql.includes("SELECT keyword FROM spam_keywords")) return { results: [] };
+                    if (sql.includes("FROM settings WHERE key IN")) return { results: [] };
                     throw new Error("unexpected inbound all query: " + sql);
                 },
                 async run() {

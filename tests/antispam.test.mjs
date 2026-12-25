@@ -54,6 +54,7 @@ function makeEnv({ history = [], rateShort = 1, rateLong = 1 } = {}) {
                         },
                         async all() {
                             if (sql.includes("SELECT keyword FROM spam_keywords")) return { results: [] };
+                            if (sql.includes("FROM settings WHERE key IN")) return { results: [] };
                             throw new Error("unexpected all: " + sql);
                         },
                         async run() {
